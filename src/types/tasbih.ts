@@ -46,7 +46,55 @@ export interface DailyHistoryEntry {
   total: number;
 }
 
-export type AppView = 'compteur' | 'invocations' | 'historique';
+export type AppView = 'compteur' | 'prieres' | 'invocations' | 'historique';
+
+export type PrayerId = 'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha';
+
+export type PrayerSlotId = 'fajr' | 'sunrise' | 'dhuhr' | 'asr' | 'maghrib' | 'isha';
+
+export type CalculationMethodId =
+  | 'auto'
+  | 'uoif'
+  | 'mwl'
+  | 'algeria'
+  | 'morocco'
+  | 'egyptian'
+  | 'umm_al_qura'
+  | 'turkey'
+  | 'isna'
+  | 'karachi';
+
+export type MadhabId = 'shafi' | 'hanafi';
+
+export type AdhanSoundId =
+  | 'madinah'
+  | 'abdelbaset'
+  | 'alger'
+  | 'hijaz'
+  | 'chime'
+  | 'fajr_alarm';
+
+export interface PrayerLocation {
+  latitude: number;
+  longitude: number;
+  city: string;
+  country?: string;
+  source: 'gps' | 'manual';
+  updatedAt: number;
+}
+
+export interface PrayerAlarmSettings {
+  masterEnabled: boolean;
+  sound: AdhanSoundId;
+  prayerSounds: Record<PrayerId, AdhanSoundId>;
+  offsetMinutes: number; // 0 = exact time, -5, -10, -15
+  prayers: Record<PrayerId, boolean>;
+  calculationMethod: CalculationMethodId;
+  madhab: MadhabId;
+  notificationsEnabled: boolean;
+  keepScreenAwake: boolean;
+  location: PrayerLocation | null;
+}
 
 export interface TasbihPreferences {
   soundEnabled: boolean;

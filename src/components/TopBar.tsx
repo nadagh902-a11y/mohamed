@@ -10,6 +10,7 @@ interface TopBarProps {
 
 const NAV_ITEMS: { id: AppView; label: string }[] = [
   { id: 'compteur', label: 'Compteur' },
+  { id: 'prieres', label: 'Prières' },
   { id: 'invocations', label: 'Invocations' },
   { id: 'historique', label: 'Historique' },
 ];

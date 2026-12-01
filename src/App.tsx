@@ -1,7 +1,9 @@
 import {
+  Bell,
   BookOpen,
   BarChart3,
   CircleDot,
+  Clock,
   Moon,
   PenLine,
   RotateCcw,
@@ -12,20 +14,35 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AdhanAlarmOverlay } from './components/AdhanAlarmOverlay';
 import { BeadRing } from './components/BeadRing';
 import { DhikrPanel } from './components/DhikrPanel';
 import { HistoryPanel } from './components/HistoryPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PrayerPanel } from './components/PrayerPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { TopBar } from './components/TopBar';
 import { BEAD_MATERIALS, DEFAULT_DHIKR_PRESETS, TARGET_OPTIONS } from './data/presets';
 import {
+  AdhanSoundId,
   AppView,
   BeadMaterialId,
+  CalculationMethodId,
   DhikrPreset,
   DhikrProgress,
+  MadhabId,
+  PrayerAlarmSettings,
+  PrayerId,
+  PrayerLocation,
   TasbihPreferences,
 } from './types/tasbih';
+import { playAdhanCall, stopAdhanCall } from './utils/adhanAudio';
+import {
+  computeDailyPrayerSchedule,
+  formatCountdown,
+  PRAYER_META,
+  reverseGeocodeCity,
+} from './utils/prayerTimes';
 import {
   playBeadClick,
   playCycleChime,
@@ -34,6 +51,7 @@ import {
 } from './utils/sound';
 
 const STORAGE_KEY = 'tesbih_app_state_v1';
+const TRIGGERED_ALARM_KEY = 'tesbih_triggered_adhan_v1';
 
 interface PersistedState {
   activeDhikrId: string;
@@ -42,6 +60,7 @@ interface PersistedState {
   progressById: Record<string, DhikrProgress>;
   dailyHistory: Record<string, number>;
   preferences: TasbihPreferences;
+  prayerAlarm: PrayerAlarmSettings;
 }
 
 function getTodayKey(): string {
@@ -61,6 +80,33 @@ const DEFAULT_PREFERENCES: TasbihPreferences = {
   dailyGoal: 300,
 };
 
+const DEFAULT_PRAYER_SOUNDS: Record<PrayerId, AdhanSoundId> = {
+  fajr: 'madinah',
+  dhuhr: 'madinah',
+  asr: 'madinah',
+  maghrib: 'madinah',
+  isha: 'madinah',
+};
+
+const DEFAULT_PRAYER_ALARM: PrayerAlarmSettings = {
+  masterEnabled: true,
+  sound: 'madinah',
+  prayerSounds: DEFAULT_PRAYER_SOUNDS,
+  offsetMinutes: 0,
+  prayers: {
+    fajr: true,
+    dhuhr: true,
+    asr: true,
+    maghrib: true,
+    isha: true,
+  },
+  calculationMethod: 'auto',
+  madhab: 'shafi',
+  notificationsEnabled: true,
+  keepScreenAwake: false,
+  location: null,
+};
+
 function loadInitialState(): PersistedState {
   if (typeof window === 'undefined') {
     return {
@@ -70,6 +116,7 @@ function loadInitialState(): PersistedState {
       progressById: {},
       dailyHistory: {},
       preferences: DEFAULT_PREFERENCES,
+      prayerAlarm: DEFAULT_PRAYER_ALARM,
     };
   }
 
@@ -77,6 +124,8 @@ function loadInitialState(): PersistedState {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedState>;
+      const parsedAlarm = parsed.prayerAlarm;
+      const fallbackSound = parsedAlarm?.sound || DEFAULT_PRAYER_ALARM.sound;
       return {
         activeDhikrId: parsed.activeDhikrId || DEFAULT_DHIKR_PRESETS[0].id,
         customPresets: Array.isArray(parsed.customPresets) ? parsed.customPresets : [],
@@ -84,6 +133,21 @@ function loadInitialState(): PersistedState {
         progressById: parsed.progressById || {},
         dailyHistory: parsed.dailyHistory || {},
         preferences: { ...DEFAULT_PREFERENCES, ...(parsed.preferences || {}) },
+        prayerAlarm: {
+          ...DEFAULT_PRAYER_ALARM,
+          ...(parsedAlarm || {}),
+          prayerSounds: {
+            fajr: parsedAlarm?.prayerSounds?.fajr || fallbackSound,
+            dhuhr: parsedAlarm?.prayerSounds?.dhuhr || fallbackSound,
+            asr: parsedAlarm?.prayerSounds?.asr || fallbackSound,
+            maghrib: parsedAlarm?.prayerSounds?.maghrib || fallbackSound,
+            isha: parsedAlarm?.prayerSounds?.isha || fallbackSound,
+          },
+          prayers: {
+            ...DEFAULT_PRAYER_ALARM.prayers,
+            ...(parsedAlarm?.prayers || {}),
+          },
+        },
       };
     }
   } catch {
@@ -97,12 +161,25 @@ function loadInitialState(): PersistedState {
     progressById: {},
     dailyHistory: {},
     preferences: DEFAULT_PREFERENCES,
+    prayerAlarm: DEFAULT_PRAYER_ALARM,
   };
 }
 
 export default function App() {
   const [state, setState] = useState<PersistedState>(loadInitialState);
-  const [activeView, setActiveView] = useState<AppView>('compteur');
+  const [activeView, setActiveView] = useState<AppView>(() => {
+    if (typeof window === 'undefined') return 'compteur';
+    const param = new URLSearchParams(window.location.search).get('view');
+    if (
+      param === 'compteur' ||
+      param === 'prieres' ||
+      param === 'invocations' ||
+      param === 'historique'
+    ) {
+      return param;
+    }
+    return 'compteur';
+  });
   const [zenMode, setZenMode] = useState(false);
   const [totalTapIndex, setTotalTapIndex] = useState(0);
   const [justCompletedCycle, setJustCompletedCycle] = useState(false);
@@ -113,7 +190,34 @@ export default function App() {
   const [quickWriteText, setQuickWriteText] = useState('');
   const [quickWriteTarget, setQuickWriteTarget] = useState<number>(33);
 
+  // Prayer times, GPS & Adhan alarm state
+  const [now, setNow] = useState<Date>(() => new Date());
+  const [gpsLoading, setGpsLoading] = useState(false);
+  const [gpsError, setGpsError] = useState<string | null>(null);
+  const [previewSoundId, setPreviewSoundId] = useState<AdhanSoundId | null>(null);
+  const [activeAlarm, setActiveAlarm] = useState<{
+    prayerId: PrayerId;
+    scheduledTimeLabel: string;
+    isTestPreview: boolean;
+  } | null>(null);
+  const [snoozeTarget, setSnoozeTarget] = useState<{
+    prayerId: PrayerId;
+    scheduledTimeLabel: string;
+    triggerAtMs: number;
+  } | null>(null);
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      return 'unsupported';
+    }
+    return Notification.permission;
+  });
+  const [wakeLockActive, setWakeLockActive] = useState(false);
+
   const cycleTimerRef = useRef<number | null>(null);
+  const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const autoGpsAttemptedRef = useRef(false);
   const todayKey = getTodayKey();
 
   // Sync dark mode class on <html>
@@ -134,6 +238,303 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [state]);
+
+  // 1-second clock tick for live prayer countdown & Adhan alarm triggers
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNow(new Date());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const prayerSchedule = useMemo(() => {
+    if (!state.prayerAlarm.location) return null;
+    return computeDailyPrayerSchedule(
+      now,
+      state.prayerAlarm.location,
+      state.prayerAlarm.calculationMethod,
+      state.prayerAlarm.madhab
+    );
+  }, [
+    now,
+    state.prayerAlarm.location,
+    state.prayerAlarm.calculationMethod,
+    state.prayerAlarm.madhab,
+  ]);
+
+  const requestGpsLocation = useCallback((silent = false) => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      if (!silent) {
+        setGpsError('La géolocalisation GPS n’est pas disponible sur cet appareil.');
+      }
+      return;
+    }
+
+    setGpsLoading(true);
+    if (!silent) setGpsError(null);
+
+    navigator.geolocation.getCurrentPosition(
+      async (position) => {
+        const { latitude, longitude } = position.coords;
+        const resolved = await reverseGeocodeCity(latitude, longitude);
+        const nextLocation: PrayerLocation = {
+          latitude,
+          longitude,
+          city: resolved.city,
+          country: resolved.country,
+          source: 'gps',
+          updatedAt: Date.now(),
+        };
+        setState((prev) => ({
+          ...prev,
+          prayerAlarm: {
+            ...prev.prayerAlarm,
+            location: nextLocation,
+          },
+        }));
+        setGpsError(null);
+        setGpsLoading(false);
+      },
+      (err) => {
+        setGpsLoading(false);
+        if (silent) return;
+        if (err.code === err.PERMISSION_DENIED) {
+          setGpsError(
+            'Autorisation GPS refusée. Vous pouvez autoriser la localisation dans votre navigateur ou choisir une ville manuellement.'
+          );
+        } else if (err.code === err.TIMEOUT) {
+          setGpsError(
+            'Délai GPS dépassé. Réessayez ou choisissez une ville manuellement.'
+          );
+        } else {
+          setGpsError(
+            'Position GPS introuvable pour le moment. Vous pouvez choisir une ville manuellement.'
+          );
+        }
+      },
+      {
+        enableHighAccuracy: false,
+        timeout: 10000,
+        maximumAge: 600000,
+      }
+    );
+  }, []);
+
+  // Automatically request GPS when opening Prières without location, or refresh stale GPS (> 6h)
+  useEffect(() => {
+    if (autoGpsAttemptedRef.current) return;
+    const loc = state.prayerAlarm.location;
+    if (!loc && activeView === 'prieres') {
+      autoGpsAttemptedRef.current = true;
+      requestGpsLocation(true);
+    } else if (
+      loc &&
+      loc.source === 'gps' &&
+      Date.now() - loc.updatedAt > 6 * 3600_000
+    ) {
+      autoGpsAttemptedRef.current = true;
+      requestGpsLocation(true);
+    }
+  }, [activeView, state.prayerAlarm.location, requestGpsLocation]);
+
+  // Also silently fetch GPS on initial load if permission is already granted
+  useEffect(() => {
+    if (state.prayerAlarm.location) return;
+    if (typeof navigator === 'undefined' || !navigator.permissions?.query) return;
+    navigator.permissions
+      .query({ name: 'geolocation' })
+      .then((perm) => {
+        if (perm.state === 'granted' && !autoGpsAttemptedRef.current) {
+          autoGpsAttemptedRef.current = true;
+          requestGpsLocation(true);
+        }
+      })
+      .catch(() => {});
+  }, [state.prayerAlarm.location, requestGpsLocation]);
+
+  const wakeLockSupported =
+    typeof navigator !== 'undefined' && 'wakeLock' in navigator;
+
+  // Screen Wake Lock for night Fajr alarm mode
+  useEffect(() => {
+    if (!wakeLockSupported) return;
+    let released = false;
+
+    const acquire = async () => {
+      if (!state.prayerAlarm.keepScreenAwake) {
+        if (wakeLockRef.current) {
+          try {
+            await wakeLockRef.current.release();
+          } catch {}
+          wakeLockRef.current = null;
+        }
+        setWakeLockActive(false);
+        return;
+      }
+      try {
+        const sentinel = await navigator.wakeLock.request('screen');
+        if (released) {
+          await sentinel.release();
+          return;
+        }
+        wakeLockRef.current = sentinel;
+        setWakeLockActive(true);
+        sentinel.addEventListener('release', () => {
+          setWakeLockActive(false);
+        });
+      } catch {
+        setWakeLockActive(false);
+      }
+    };
+
+    acquire();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && state.prayerAlarm.keepScreenAwake) {
+        acquire();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      released = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+    };
+  }, [state.prayerAlarm.keepScreenAwake, wakeLockSupported]);
+
+  const fireAdhanAlarm = useCallback(
+    (prayerId: PrayerId, scheduledTimeLabel: string, isTestPreview = false) => {
+      setPreviewSoundId(null);
+      setActiveAlarm({ prayerId, scheduledTimeLabel, isTestPreview });
+      const chosenSound =
+        state.prayerAlarm.prayerSounds?.[prayerId] || state.prayerAlarm.sound;
+      playAdhanCall(chosenSound, { loop: !isTestPreview });
+      if (state.preferences.vibrationEnabled) {
+        triggerHaptic([300, 180, 300, 180, 450]);
+      }
+
+      if (!isTestPreview && typeof window !== 'undefined' && 'Notification' in window) {
+        if (Notification.permission === 'granted') {
+          const meta = PRAYER_META[prayerId];
+          const title = `Appel à la prière · ${meta.french} (${scheduledTimeLabel})`;
+          const body = `${meta.arabic} — Il est l’heure de la prière du ${meta.french}.`;
+          const iconUrl = `${import.meta.env.BASE_URL}pwa-192x192.png`;
+          if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.ready
+              .then((reg) =>
+                reg.showNotification(title, {
+                  body,
+                  icon: iconUrl,
+                  tag: `adhan-${prayerId}`,
+                })
+              )
+              .catch(() => {
+                new Notification(title, { body, icon: iconUrl });
+              });
+          } else {
+            new Notification(title, { body, icon: iconUrl });
+          }
+        }
+      }
+    },
+    [
+      state.prayerAlarm.prayerSounds,
+      state.prayerAlarm.sound,
+      state.preferences.vibrationEnabled,
+    ]
+  );
+
+  // Check every second if a prayer alarm or snooze alarm should trigger
+  useEffect(() => {
+    const nowMs = now.getTime();
+
+    if (snoozeTarget && nowMs >= snoozeTarget.triggerAtMs) {
+      const target = snoozeTarget;
+      setSnoozeTarget(null);
+      fireAdhanAlarm(target.prayerId, target.scheduledTimeLabel, false);
+      return;
+    }
+
+    if (!prayerSchedule || !state.prayerAlarm.masterEnabled) return;
+
+    let alreadyTriggered = '';
+    try {
+      alreadyTriggered = window.localStorage.getItem(TRIGGERED_ALARM_KEY) || '';
+    } catch {}
+
+    for (const slot of prayerSchedule.slots) {
+      if (!slot.isAdhanPrayer) continue;
+      const prayerId = slot.id as PrayerId;
+      if (!state.prayerAlarm.prayers[prayerId]) continue;
+
+      const triggerTimeMs =
+        slot.time.getTime() + state.prayerAlarm.offsetMinutes * 60_000;
+      const diffMs = nowMs - triggerTimeMs;
+      const triggerKey = `${todayKey}_${prayerId}_${state.prayerAlarm.offsetMinutes}`;
+
+      if (diffMs >= 0 && diffMs < 55_000 && alreadyTriggered !== triggerKey) {
+        try {
+          window.localStorage.setItem(TRIGGERED_ALARM_KEY, triggerKey);
+        } catch {}
+        fireAdhanAlarm(prayerId, slot.formattedTime, false);
+        break;
+      }
+    }
+  }, [
+    now,
+    todayKey,
+    prayerSchedule,
+    snoozeTarget,
+    state.prayerAlarm.masterEnabled,
+    state.prayerAlarm.prayers,
+    state.prayerAlarm.offsetMinutes,
+    fireAdhanAlarm,
+  ]);
+
+  const handleStopAlarm = useCallback(() => {
+    stopAdhanCall();
+    setActiveAlarm(null);
+    setPreviewSoundId(null);
+  }, []);
+
+  const handleSnoozeAlarm = useCallback(() => {
+    if (!activeAlarm) return;
+    stopAdhanCall();
+    setSnoozeTarget({
+      prayerId: activeAlarm.prayerId,
+      scheduledTimeLabel: activeAlarm.scheduledTimeLabel,
+      triggerAtMs: Date.now() + 5 * 60_000,
+    });
+    setActiveAlarm(null);
+  }, [activeAlarm]);
+
+  const handleTogglePreviewSound = useCallback(
+    (soundId: AdhanSoundId) => {
+      if (previewSoundId === soundId) {
+        stopAdhanCall();
+        setPreviewSoundId(null);
+      } else {
+        setPreviewSoundId(soundId);
+        playAdhanCall(soundId, {
+          loop: false,
+          onEnded: () => setPreviewSoundId(null),
+        });
+      }
+    },
+    [previewSoundId]
+  );
+
+  const handleRequestNotificationPermission = useCallback(async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+    } catch {}
+  }, []);
 
   const allPresets = useMemo(
     () => [...DEFAULT_DHIKR_PRESETS, ...state.customPresets],
@@ -611,7 +1012,65 @@ export default function App() {
           </div>
         </main>
       ) : (
-        <main className="mx-auto max-w-6xl px-3 pt-3 pb-20 sm:px-6 lg:py-8 lg:pb-12">
+        <main className="mx-auto max-w-6xl px-3 pt-2.5 pb-16 sm:px-6 lg:py-8 lg:pb-12">
+          {/* Mobile / Tablet Navigation (< lg) placed at top so bottom badges never overlap tabs */}
+          <nav
+            aria-label="Navigation mobile"
+            className="mb-3 grid grid-cols-4 gap-1 rounded-2xl border border-[#132A23]/10 bg-white p-1 dark:border-[#EBF0ED]/10 dark:bg-[#131C19] lg:hidden"
+          >
+            <button
+              type="button"
+              onClick={() => setActiveView('compteur')}
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition-colors ${
+                activeView === 'compteur'
+                  ? 'bg-[#1B5E48] text-white dark:bg-[#34A87E] dark:text-[#0C1210]'
+                  : 'text-[#132A23]/65 hover:text-[#132A23] dark:text-[#EBF0ED]/65'
+              }`}
+            >
+              <CircleDot className="h-4 w-4" aria-hidden="true" />
+              <span>Compteur</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveView('prieres')}
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition-colors ${
+                activeView === 'prieres'
+                  ? 'bg-[#1B5E48] text-white dark:bg-[#34A87E] dark:text-[#0C1210]'
+                  : 'text-[#132A23]/65 hover:text-[#132A23] dark:text-[#EBF0ED]/65'
+              }`}
+            >
+              <Clock className="h-4 w-4" aria-hidden="true" />
+              <span>Prières</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveView('invocations')}
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition-colors ${
+                activeView === 'invocations'
+                  ? 'bg-[#1B5E48] text-white dark:bg-[#34A87E] dark:text-[#0C1210]'
+                  : 'text-[#132A23]/65 hover:text-[#132A23] dark:text-[#EBF0ED]/65'
+              }`}
+            >
+              <BookOpen className="h-4 w-4" aria-hidden="true" />
+              <span>Invocations</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveView('historique')}
+              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition-colors ${
+                activeView === 'historique'
+                  ? 'bg-[#1B5E48] text-white dark:bg-[#34A87E] dark:text-[#0C1210]'
+                  : 'text-[#132A23]/65 hover:text-[#132A23] dark:text-[#EBF0ED]/65'
+              }`}
+            >
+              <BarChart3 className="h-4 w-4" aria-hidden="true" />
+              <span>Historique</span>
+            </button>
+          </nav>
+
           {activeView === 'compteur' && (
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start lg:gap-8">
               {/* Left / Center Tactile Counter Studio */}
@@ -1072,6 +1531,61 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Next Prayer Quick Strip inside Counter Sidebar */}
+                <div className="rounded-2xl border border-[#132A23]/10 bg-white p-4 sm:p-5 dark:border-[#EBF0ED]/10 dark:bg-[#131C19]">
+                  {prayerSchedule ? (
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs text-[#132A23]/60 dark:text-[#EBF0ED]/60">
+                          <Bell className="h-3.5 w-3.5 text-[#1B5E48] dark:text-[#34A87E]" aria-hidden="true" />
+                          <span>
+                            {prayerSchedule.nextPrayer.isTomorrow
+                              ? 'Prochaine prière (demain)'
+                              : 'Prochaine prière'}
+                          </span>
+                          {state.prayerAlarm.location && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="truncate">{state.prayerAlarm.location.city}</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="mt-1 flex items-baseline gap-2">
+                          <span className="font-display text-lg font-semibold text-[#132A23] dark:text-[#EBF0ED]">
+                            {prayerSchedule.nextPrayer.french}
+                          </span>
+                          <span className="font-mono text-base font-semibold text-[#1B5E48] tabular-nums dark:text-[#34A87E]">
+                            {prayerSchedule.nextPrayer.formattedTime}
+                          </span>
+                          <span className="font-mono text-xs text-[#132A23]/55 tabular-nums dark:text-[#EBF0ED]/55">
+                            · {formatCountdown(Math.max(0, prayerSchedule.nextPrayer.time.getTime() - now.getTime()))}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveView('prieres')}
+                        className="min-h-[38px] rounded-xl border border-[#132A23]/12 bg-[#F7F8F6] px-3 py-1.5 text-xs font-medium text-[#132A23] transition-colors hover:bg-[#132A23]/6 dark:border-[#EBF0ED]/12 dark:bg-[#0C1210] dark:text-[#EBF0ED] whitespace-nowrap shrink-0"
+                      >
+                        Horaires
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="text-xs text-[#132A23]/70 dark:text-[#EBF0ED]/70">
+                        Horaires de prière GPS et réveil Adhan
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveView('prieres')}
+                        className="min-h-[38px] rounded-xl bg-[#1B5E48] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#154A39] dark:bg-[#34A87E] dark:text-[#0C1210] whitespace-nowrap shrink-0"
+                      >
+                        Configurer
+                      </button>
+                    </div>
+                  )}
+                </div>
+
                 {/* PWA Install Prompt / Guide */}
                 <PWAInstallButton />
 
@@ -1087,6 +1601,136 @@ export default function App() {
                   />
                 </div>
               </aside>
+            </div>
+          )}
+
+          {activeView === 'prieres' && (
+            <div className="mx-auto max-w-5xl">
+              <PrayerPanel
+                now={now}
+                settings={state.prayerAlarm}
+                schedule={prayerSchedule}
+                gpsLoading={gpsLoading}
+                gpsError={gpsError}
+                previewSoundId={previewSoundId}
+                notificationPermission={notificationPermission}
+                wakeLockSupported={wakeLockSupported}
+                wakeLockActive={wakeLockActive}
+                onRequestGps={() => requestGpsLocation(false)}
+                onSelectManualCity={(loc) => {
+                  setGpsError(null);
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      location: loc,
+                    },
+                  }));
+                }}
+                onToggleMasterAlarm={() =>
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      masterEnabled: !prev.prayerAlarm.masterEnabled,
+                    },
+                  }))
+                }
+                onTogglePrayerAlarm={(prayerId) =>
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      prayers: {
+                        ...prev.prayerAlarm.prayers,
+                        [prayerId]: !prev.prayerAlarm.prayers[prayerId],
+                      },
+                    },
+                  }))
+                }
+                onChangeSound={(sound: AdhanSoundId) => {
+                  stopAdhanCall();
+                  setPreviewSoundId(null);
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      sound,
+                    },
+                  }));
+                }}
+                onApplySoundToAll={(sound: AdhanSoundId) => {
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      sound,
+                      prayerSounds: {
+                        fajr: sound,
+                        dhuhr: sound,
+                        asr: sound,
+                        maghrib: sound,
+                        isha: sound,
+                      },
+                    },
+                  }));
+                }}
+                onChangePrayerSound={(prayerId: PrayerId, sound: AdhanSoundId) => {
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      prayerSounds: {
+                        ...prev.prayerAlarm.prayerSounds,
+                        [prayerId]: sound,
+                      },
+                    },
+                  }));
+                }}
+                onChangeOffset={(offsetMinutes: number) =>
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      offsetMinutes,
+                    },
+                  }))
+                }
+                onChangeMethod={(calculationMethod: CalculationMethodId) =>
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      calculationMethod,
+                    },
+                  }))
+                }
+                onChangeMadhab={(madhab: MadhabId) =>
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      madhab,
+                    },
+                  }))
+                }
+                onTogglePreviewSound={handleTogglePreviewSound}
+                onTriggerTestAlarmOverlay={() => {
+                  const targetPrayer = prayerSchedule?.nextPrayer.id || 'fajr';
+                  const targetTime = prayerSchedule?.nextPrayer.formattedTime || '05:42';
+                  fireAdhanAlarm(targetPrayer, targetTime, true);
+                }}
+                onRequestNotificationPermission={handleRequestNotificationPermission}
+                onToggleKeepScreenAwake={() =>
+                  setState((prev) => ({
+                    ...prev,
+                    prayerAlarm: {
+                      ...prev.prayerAlarm,
+                      keepScreenAwake: !prev.prayerAlarm.keepScreenAwake,
+                    },
+                  }))
+                }
+              />
             </div>
           )}
 
@@ -1126,53 +1770,15 @@ export default function App() {
         </footer>
       )}
 
-      {/* Mobile Bottom Tab Bar (< lg, hidden in Zen mode) */}
-      {!zenMode && (
-        <nav
-          aria-label="Navigation mobile"
-          className="fixed inset-x-0 bottom-0 z-40 border-t border-[#132A23]/10 bg-white/95 backdrop-blur-md dark:border-[#EBF0ED]/10 dark:bg-[#131C19]/95 lg:hidden"
-        >
-          <div className="grid h-14 grid-cols-3 items-center">
-            <button
-              type="button"
-              onClick={() => setActiveView('compteur')}
-              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
-                activeView === 'compteur'
-                  ? 'text-[#1B5E48] dark:text-[#34A87E]'
-                  : 'text-[#132A23]/55 dark:text-[#EBF0ED]/55'
-              }`}
-            >
-              <CircleDot className="h-[19px] w-[19px]" aria-hidden="true" />
-              <span>Compteur</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveView('invocations')}
-              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
-                activeView === 'invocations'
-                  ? 'text-[#1B5E48] dark:text-[#34A87E]'
-                  : 'text-[#132A23]/55 dark:text-[#EBF0ED]/55'
-              }`}
-            >
-              <BookOpen className="h-[19px] w-[19px]" aria-hidden="true" />
-              <span>Invocations</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveView('historique')}
-              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
-                activeView === 'historique'
-                  ? 'text-[#1B5E48] dark:text-[#34A87E]'
-                  : 'text-[#132A23]/55 dark:text-[#EBF0ED]/55'
-              }`}
-            >
-              <BarChart3 className="h-[19px] w-[19px]" aria-hidden="true" />
-              <span>Historique</span>
-            </button>
-          </div>
-        </nav>
+      {activeAlarm && (
+        <AdhanAlarmOverlay
+          prayerId={activeAlarm.prayerId}
+          scheduledTimeLabel={activeAlarm.scheduledTimeLabel}
+          cityLabel={state.prayerAlarm.location?.city || ''}
+          isTestPreview={activeAlarm.isTestPreview}
+          onStop={handleStopAlarm}
+          onSnooze={handleSnoozeAlarm}
+        />
       )}
 
       <OfflineIndicator />
